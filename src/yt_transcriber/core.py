@@ -109,30 +109,38 @@ def _valid_video(info: dict) -> None:
         raise TranscriptionError("Дождитесь окончания трансляции и используйте её запись.")
 
 
-class _QuietLogger:
-    """Do not print chatty extractor logs or secrets to the console."""
+class _ExtractorLogger:
+    """Report extractor warnings/errors, not verbose request logs."""
+
+    def __init__(self, diagnostic: Phase):
+        self.diagnostic = diagnostic
 
     def debug(self, message):
         pass
 
     def warning(self, message):
-        pass
+        self.diagnostic(f"yt-dlp: предупреждение: {message}")
 
     def error(self, message):
-        pass
+        self.diagnostic(f"yt-dlp: ошибка: {message}")
 
 
 def download_audio(url: str, work: Path, cancel: Cancellation,
-                   phase: Phase, progress: Progress) -> tuple[Path, str]:
+                   phase: Phase, progress: Progress,
+                   diagnostic: Phase = lambda _: None) -> tuple[Path, str]:
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
     cancel.check()
+    diagnostic("JS-рантаймы: " + ", ".join(
+        f"{name}={'найден' if shutil.which(name) else 'не найден'}"
+        for name in ("deno", "node")
+    ))
     phase("Получение информации о видео…")
     common = {
         "quiet": True,
-        "no_warnings": True,
-        "logger": _QuietLogger(),
+        "no_warnings": False,
+        "logger": _ExtractorLogger(diagnostic),
         "noplaylist": True,
         "playlist_items": "1",
         "js_runtimes": {"deno": {}, "node": {}},
@@ -392,7 +400,8 @@ def save_unique(destination: Path, title: str, content: str) -> Path:
     raise TranscriptionError("Не удалось подобрать свободное имя TXT-файла.")
 
 
-def run_job(job: Job, cancel: Cancellation, phase: Phase, progress: Progress) -> Result:
+def run_job(job: Job, cancel: Cancellation, phase: Phase, progress: Progress,
+            diagnostic: Phase = lambda _: None) -> Result:
     if not job.api_key.strip():
         raise TranscriptionError("Укажите API-ключ Deepgram.")
     kind, source = source_kind(job.source)
@@ -400,10 +409,11 @@ def run_job(job: Job, cancel: Cancellation, phase: Phase, progress: Progress) ->
     if not destination.is_dir():
         raise TranscriptionError("Папка для результата не существует.")
     ffmpeg_executable()  # Fail before downloading.
+    diagnostic("FFmpeg найден.")
     with tempfile.TemporaryDirectory(prefix="yt-transcriber-") as directory:
         work = Path(directory)
         if kind == "url":
-            media, title = download_audio(str(source), work, cancel, phase, progress)
+            media, title = download_audio(str(source), work, cancel, phase, progress, diagnostic)
         else:
             assert isinstance(source, Path)
             media, title = source, source.stem

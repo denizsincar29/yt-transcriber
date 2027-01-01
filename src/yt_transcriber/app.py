@@ -2,23 +2,28 @@
 from __future__ import annotations
 
 import sys
+import platform
+import traceback
+from importlib.metadata import version, PackageNotFoundError
 from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QSettings, QStandardPaths, QThread, QTimer, QUrl, Signal, Qt
-from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QDesktopServices, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QInputDialog, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QVBoxLayout, QWidget,
 )
 
-from .core import Cancellation, Cancelled, Job, Result, run_job, source_kind
+from .core import Cancellation, Cancelled, Job, Result, TranscriptionError, run_job, source_kind
 from .credentials import load_api_key, save_api_key
+from .diagnostics import DiagnosticLog, redact
 from .languages import LANGUAGES
 
 
 class Worker(QThread):
     phase = Signal(str)
+    diagnostic = Signal(str)
     progress = Signal(int)
     success = Signal(object)
     failure = Signal(str)
@@ -31,17 +36,19 @@ class Worker(QThread):
 
     def run(self):
         try:
-            result = run_job(self.job, self.token, self.phase.emit, self.progress.emit)
+            result = run_job(self.job, self.token, self.phase.emit, self.progress.emit,
+                             self.diagnostic.emit)
         except Cancelled:
             self.cancelled.emit()
         except Exception as exc:
             if self.token.cancelled:
                 self.cancelled.emit()
             else:
-                message = str(exc) or type(exc).__name__
-                if self.job.api_key:
-                    message = message.replace(self.job.api_key, "[скрыто]")
-                self.failure.emit(message)
+                secrets = (self.job.api_key, self.job.source)
+                if not isinstance(exc, TranscriptionError):
+                    self.diagnostic.emit(redact(traceback.format_exc(), secrets))
+                message = f"{type(exc).__name__}: {exc}"
+                self.failure.emit(redact(message, secrets))
         else:
             self.success.emit(result)
 
@@ -84,6 +91,8 @@ class Window(QMainWindow):
         self.outcome = ""
         self.settings = QSettings("yt-transcriber", "yt-transcriber")
         self.api_key, self.key_source = load_api_key()
+        log_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        self.diagnostics = DiagnosticLog(Path(log_dir) / "logs" if log_dir else None)
 
         container = QWidget()
         self.setCentralWidget(container)
@@ -148,6 +157,25 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         layout.addWidget(self.progress)
 
+        self.journal = QPlainTextEdit()
+        self.journal.setReadOnly(True)
+        self.journal.setTabChangesFocus(True)
+        self.journal.setAccessibleName("Журнал работы и ошибок")
+        self.journal.document().setMaximumBlockCount(500)
+        self.journal.setMaximumHeight(130)
+        journal_label = QLabel("&Журнал работы и ошибок:")
+        journal_label.setBuddy(self.journal)
+        layout.addWidget(journal_label)
+        layout.addWidget(self.journal)
+        journal_actions = QHBoxLayout()
+        self.copy_log_button = button("Скопировать &журнал", self.copy_log)
+        self.open_log_button = button("Открыть папку логов", self.open_logs)
+        self.open_log_button.setEnabled(self.diagnostics.path is not None)
+        journal_actions.addWidget(self.copy_log_button)
+        journal_actions.addWidget(self.open_log_button)
+        journal_actions.addStretch()
+        layout.addLayout(journal_actions)
+
         self.transcript = QPlainTextEdit()
         self.transcript.setReadOnly(True)
         self.transcript.setTabChangesFocus(True)
@@ -180,7 +208,8 @@ class Window(QMainWindow):
         chain = [
             self.source, self.browse_source, self.key_button, self.language,
             self.destination, self.browse_destination, self.start_button,
-            self.cancel_button, self.status, self.progress, self.transcript, self.saved_path,
+            self.cancel_button, self.status, self.progress, self.journal, self.copy_log_button,
+            self.open_log_button, self.transcript, self.saved_path,
             self.save_as_button, self.open_directory_button,
         ]
         for first, second in zip(chain, chain[1:]):
@@ -194,11 +223,43 @@ class Window(QMainWindow):
                 ("Ctrl+Return", self.start),
                 ("Ctrl+Enter", self.start),
                 ("Ctrl+Shift+X", self.cancel),
+                ("Ctrl+Shift+L", self.focus_journal),
                 ("Ctrl+S", self.save_as),
             )
         ]
+        packages = []
+        for package in ("yt-transcriber", "PySide6-Essentials", "yt-dlp"):
+            try:
+                packages.append(f"{package} {version(package)}")
+            except PackageNotFoundError:
+                pass
+        self._log(f"Запуск: {platform.system()} {platform.release()}, Python {platform.python_version()}; "
+                  + ", ".join(packages))
+        if self.diagnostics.path is None:
+            self._log("Не удалось создать файл логов: журнал доступен только в окне.")
 
-    def _status(self, message: str, *, urgent: bool = False):
+    def _log(self, message: str):
+        # Do not include API keys or the full source in shared diagnostics.
+        secrets = (self.api_key, self.source.text().strip())
+        self.journal.appendPlainText(self.diagnostics.append(message, secrets=secrets))
+
+    def focus_journal(self):
+        self.journal.setFocus()
+        self.journal.moveCursor(QTextCursor.MoveOperation.End)
+        self.journal.moveCursor(QTextCursor.MoveOperation.StartOfBlock)
+
+    def copy_log(self):
+        QApplication.clipboard().setText(self.journal.toPlainText())
+        self._status("Журнал скопирован.", log=False)
+
+    def open_logs(self):
+        if self.diagnostics.path is not None:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.diagnostics.path.parent))):
+                self._status("Не удалось открыть папку логов. Используйте «Скопировать журнал».", urgent=True)
+
+    def _status(self, message: str, *, urgent: bool = False, log: bool = True):
+        if log:
+            self._log(message)
         self.status.setText(message)
         self.status.setAccessibleName(f"Состояние: {message}")
         announce(self.status, message, urgent)
@@ -282,6 +343,8 @@ class Window(QMainWindow):
         self.open_directory_button.setEnabled(not running and self.result is not None)
 
     def _validation_error(self, message: str, widget: QWidget):
+        self._log(f"Ошибка проверки данных: {message}")
+        self._status("Ошибка проверки данных. Подробности в журнале.", urgent=True, log=False)
         QMessageBox.warning(self, "Проверьте данные", message)
         widget.setFocus()
 
@@ -326,7 +389,7 @@ class Window(QMainWindow):
         if self.worker is not None:
             return
         try:
-            source_kind(self.source.text())
+            kind, _ = source_kind(self.source.text())
         except Exception as exc:
             self._validation_error(str(exc), self.source)
             return
@@ -346,12 +409,14 @@ class Window(QMainWindow):
         self._set_running(True)
         # Keep the previous transcript until the new job succeeds.
         self.progress.setRange(0, 0)
+        self._log(f"Новая задача: источник={kind}, язык={job.language}")
         self._status("Начинаю обработку…")
         self.cancel_button.setFocus()
 
         worker = Worker(job, self)
         self.worker = worker
         worker.phase.connect(self.on_phase)
+        worker.diagnostic.connect(self._log)
         worker.progress.connect(self.on_progress)
         worker.success.connect(self.on_success)
         worker.failure.connect(self.on_failure)
@@ -376,15 +441,18 @@ class Window(QMainWindow):
         self.saved_path.setText(str(result.file_path))
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self._status(f"Готово. Текст сохранён: {result.file_path.name}")
+        self._log("Готово. Текст сохранён.")
+        self._status(f"Готово. Текст сохранён: {result.file_path.name}", log=False)
 
     def on_failure(self, message: str):
         self.outcome = "failure"
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self._status("Ошибка обработки.", urgent=True)
-        if not self.close_after:
-            QMessageBox.critical(self, "Ошибка", message)
+        message = redact(message, (self.api_key, self.source.text().strip()))
+        self._log(f"Ошибка обработки: {message}")
+        first_line = message.splitlines()[0] if message else "Неизвестная ошибка."
+        self._status(f"Ошибка обработки: {first_line[:180]}. Подробности в журнале.",
+                     urgent=True, log=False)
 
     def on_cancelled(self):
         self.outcome = "cancelled"
@@ -403,6 +471,8 @@ class Window(QMainWindow):
             self.close()
         elif self.outcome == "success":
             self.transcript.setFocus()
+        elif self.outcome == "failure":
+            self.focus_journal()
         else:
             self.start_button.setFocus()
 
@@ -425,9 +495,11 @@ class Window(QMainWindow):
         file = QSaveFile(path)
         if (not file.open(QIODevice.OpenModeFlag.WriteOnly)
                 or file.write(data) != len(data) or not file.commit()):
+            self._log(f"Ошибка сохранения: {file.errorString()}")
             QMessageBox.critical(self, "Ошибка сохранения", file.errorString())
             return
-        self._status(f"Копия сохранена: {path}")
+        self._log("Копия TXT сохранена.")
+        self._status(f"Копия сохранена: {path}", log=False)
 
     def open_directory(self):
         if self.result is not None:
@@ -440,6 +512,7 @@ class Window(QMainWindow):
             self.cancel()
             event.ignore()
         else:
+            self.diagnostics.close()
             event.accept()
 
 

@@ -32,7 +32,7 @@ class GuiTests(unittest.TestCase):
             input_file = folder / "file.wav"
             input_file.touch()
             result_path = folder / "file.txt"
-            def fake(job, cancel, phase, progress):
+            def fake(job, cancel, phase, progress, diagnostic):
                 phase("Тест этапа")
                 progress(50)
                 result_path.write_text("Тест!", encoding="utf-8")
@@ -137,7 +137,7 @@ class GuiTests(unittest.TestCase):
                     dialog = QApplication.activeModalWidget()
                     if isinstance(dialog, QMessageBox):
                         dialog.defaultButton().click()
-                def fake(job, cancel, phase, progress):
+                def fake(job, cancel, phase, progress, diagnostic):
                     output = job.destination / "input.txt"
                     output.write_text("Done.", encoding="utf-8")
                     return Result("Done.", output)
@@ -193,5 +193,36 @@ class GuiTests(unittest.TestCase):
                     self.assertIsNone(window._prepare_destination())
                     error.assert_called_once()
                 self.assertFalse(destination.exists())
+            finally:
+                window.close()
+
+    def test_background_error_in_journal_and_clipboard(self):
+        from yt_transcriber.core import TranscriptionError
+        with tempfile.TemporaryDirectory() as directory:
+            input_file = Path(directory) / "file.wav"
+            input_file.touch()
+            with patch("yt_transcriber.app.load_api_key", return_value=("fake-private-api-key", "stored")):
+                window = Window()
+            window.show()
+            try:
+                window.source.setText(str(input_file))
+                window.destination.setText(directory)
+                def fail(job, cancel, phase, progress, diagnostic):
+                    phase("Этап теста")
+                    diagnostic("yt-dlp: предупреждение: тест")
+                    raise TranscriptionError("Тестовая ошибка https://example.com/private?token=secret fake-private-api-key")
+                with patch("yt_transcriber.app.run_job", side_effect=fail):
+                    window.start()
+                    self.wait_worker(window)
+                self.app.processEvents()
+                text = window.journal.toPlainText()
+                self.assertIn("Тестовая ошибка", text)
+                self.assertIn("yt-dlp: предупреждение", text)
+                self.assertIn("Этап теста", text)
+                self.assertNotIn("fake-private-api-key", text)
+                self.assertNotIn("token=secret", text)
+                self.assertTrue(window.journal.hasFocus())
+                window.copy_log()
+                self.assertEqual(QApplication.clipboard().text(), text)
             finally:
                 window.close()
