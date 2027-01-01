@@ -226,3 +226,49 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(QApplication.clipboard().text(), text)
             finally:
                 window.close()
+
+    def test_selected_destination_remembered_without_job(self):
+        from PySide6.QtCore import QSettings
+        with tempfile.TemporaryDirectory() as directory:
+            settings_file = str(Path(directory) / "settings.ini")
+            output = str(Path(directory) / "output")
+            Path(output).mkdir()
+            def new_settings(*_):
+                return QSettings(settings_file, QSettings.Format.IniFormat)
+            with (
+                patch("yt_transcriber.app.QSettings", side_effect=new_settings),
+                patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")),
+                patch("yt_transcriber.app.QFileDialog.getExistingDirectory", return_value=output),
+            ):
+                first = Window()
+                first.choose_destination()
+                self.assertEqual(new_settings().value("destination", type=str), output)
+                first.close()
+                second = Window()
+                try:
+                    self.assertEqual(second.destination.text(), output)
+                finally:
+                    second.close()
+
+    def test_typed_missing_destination_remembered_without_job(self):
+        from PySide6.QtCore import QSettings
+        with tempfile.TemporaryDirectory() as directory:
+            settings_file = str(Path(directory) / "settings.ini")
+            output = str(Path(directory) / "not-yet-created" / "output")
+            def new_settings(*_):
+                return QSettings(settings_file, QSettings.Format.IniFormat)
+            with (
+                patch("yt_transcriber.app.QSettings", side_effect=new_settings),
+                patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")),
+            ):
+                first = Window()
+                first.destination.setText(output)
+                first.destination.editingFinished.emit()
+                self.assertEqual(new_settings().value("destination", type=str), output)
+                first.close()
+                second = Window()
+                try:
+                    self.assertEqual(second.destination.text(), output)
+                    self.assertFalse(Path(output).exists())
+                finally:
+                    second.close()

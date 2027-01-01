@@ -127,10 +127,12 @@ class Window(QMainWindow):
         default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
         if not default_dir or not Path(default_dir).is_dir():
             default_dir = str(Path.home())
-        self.destination = QLineEdit(self.settings.value("destination", default_dir, type=str))
-        if not Path(self.destination.text()).is_dir():
-            self.destination.setText(default_dir)
+        saved_destination = self.settings.value("destination", "", type=str).strip()
+        # Preserve the user's chosen path even if the folder has been removed.
+        # The existing create-folder dialog handles that case when they start.
+        self.destination = QLineEdit(saved_destination or default_dir)
         self.destination.setAccessibleName("Папка для TXT")
+        self.destination.editingFinished.connect(self._remember_destination)
         self.browse_destination = button("Выбрать &папку…", self.choose_destination)
         dest_label = QLabel("Папка для &TXT:")
         dest_label.setBuddy(self.destination)
@@ -332,7 +334,19 @@ class Window(QMainWindow):
         path = QFileDialog.getExistingDirectory(self, "Папка для текста", self.destination.text())
         if path:
             self.destination.setText(path)
+            self._remember_destination()
             self.destination.setFocus()
+
+    def _remember_destination(self, path: str | None = None):
+        value = (self.destination.text() if path is None else path).strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        if not value:
+            return
+        self.settings.setValue("destination", value)
+        self.settings.sync()
+        if self.settings.status() != self.settings.Status.NoError:
+            self._log("Не удалось сохранить выбранную папку в настройках.")
 
     def _set_running(self, running: bool):
         for widget in (self.source, self.browse_source, self.key_button, self.language,
@@ -371,6 +385,7 @@ class Window(QMainWindow):
         try:
             destination = Path(value).expanduser().resolve()
             if destination.is_dir():
+                self.destination.setText(str(destination))
                 return destination
             if destination.exists():
                 self._validation_error("Указанный путь ведёт к файлу, а не к папке.", self.destination)
@@ -402,7 +417,7 @@ class Window(QMainWindow):
 
         job = Job(self.source.text(), key, self.language.currentData(), destination)
         self.settings.setValue("language", job.language)
-        self.settings.setValue("destination", str(destination))
+        self._remember_destination(str(destination))
         self.cancelling = False
         self.outcome = ""
         self.close_after = False
@@ -512,6 +527,7 @@ class Window(QMainWindow):
             self.cancel()
             event.ignore()
         else:
+            self._remember_destination()
             self.diagnostics.close()
             event.accept()
 
