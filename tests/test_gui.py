@@ -348,3 +348,45 @@ class GuiTests(unittest.TestCase):
                     self.assertEqual(window.transcript.toPlainText(), "Done.")
                 finally:
                     window.close()
+
+    def test_readonly_journal_and_transcript_accessible_caret(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QAccessible, QTextCursor
+        from PySide6.QtTest import QTest
+        sample = "Первый ряд\nВторой ряд\nТретий ряд"
+        with patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")):
+            window = Window()
+        window.show()
+        try:
+            self.app.processEvents()
+            for edit in (window.journal, window.transcript):
+                with self.subTest(field=edit.accessibleName()):
+                    self.assertTrue(edit.isReadOnly())
+                    self.assertTrue(edit.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByKeyboard)
+                    edit.setPlainText(sample)
+                    edit.moveCursor(QTextCursor.MoveOperation.Start)
+                    edit.setFocus()
+                    self.app.processEvents()
+                    interface = QAccessible.queryAccessibleInterface(edit)
+                    text_interface = interface.textInterface()
+                    self.assertIsNotNone(text_interface)
+                    self.assertEqual(text_interface.cursorPosition(), 0)
+                    QTest.keyClick(edit, Qt.Key.Key_Right)
+                    self.assertEqual(edit.textCursor().position(), 1)
+                    self.assertEqual(text_interface.cursorPosition(), 1)
+                    QTest.keyClick(edit, Qt.Key.Key_Down)
+                    self.assertGreater(edit.textCursor().position(), 1)
+                    self.assertEqual(text_interface.cursorPosition(), edit.textCursor().position())
+                    QTest.keyClick(edit, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+                    self.assertEqual(text_interface.cursorPosition(), len(sample))
+                    QTest.keyClick(edit, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
+                    self.assertEqual(text_interface.cursorPosition(), 0)
+                    QTest.keyClick(edit, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+                    self.assertEqual(edit.textCursor().selectedText(), sample[0])
+                    QTest.keyClicks(edit, "Z")
+                    self.assertEqual(edit.toPlainText(), sample)
+                    QTest.keyClick(edit, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+                    QTest.keyClick(edit, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+                    self.assertEqual(QApplication.clipboard().text(), sample)
+        finally:
+            window.close()

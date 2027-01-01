@@ -71,6 +71,20 @@ def button(text: str, callback) -> QPushButton:
     return control
 
 
+def configure_readable_text(edit: QPlainTextEdit, name: str) -> None:
+    """Keep the text read-only while exposing a navigable accessibility caret."""
+    edit.setReadOnly(True)
+    # setReadOnly() resets the interaction flags to mouse selection only.
+    edit.setTextInteractionFlags(
+        Qt.TextInteractionFlag.TextSelectableByKeyboard
+        | Qt.TextInteractionFlag.TextSelectableByMouse
+    )
+    edit.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    edit.setTabChangesFocus(True)
+    edit.setAccessibleName(name)
+    edit.setAccessibleDescription("Для чтения используйте стрелки и Home/End. Ctrl+A выделяет весь текст.")
+
+
 def field_row(edit: QLineEdit, browse: QPushButton) -> QWidget:
     widget = QWidget()
     layout = QHBoxLayout(widget)
@@ -185,9 +199,7 @@ class Window(QMainWindow):
         layout.addWidget(self.progress)
 
         self.journal = QPlainTextEdit()
-        self.journal.setReadOnly(True)
-        self.journal.setTabChangesFocus(True)
-        self.journal.setAccessibleName("Журнал работы и ошибок")
+        configure_readable_text(self.journal, "Журнал работы и ошибок")
         self.journal.document().setMaximumBlockCount(500)
         self.journal.setMaximumHeight(130)
         journal_label = QLabel("&Журнал работы и ошибок:")
@@ -204,9 +216,7 @@ class Window(QMainWindow):
         layout.addLayout(journal_actions)
 
         self.transcript = QPlainTextEdit()
-        self.transcript.setReadOnly(True)
-        self.transcript.setTabChangesFocus(True)
-        self.transcript.setAccessibleName("Распознанный текст")
+        configure_readable_text(self.transcript, "Распознанный текст")
         # No syntax highlighting, rich text, custom painting or per-word widgets.
         transcript_label = QLabel("&Результат:")
         transcript_label.setBuddy(self.transcript)
@@ -512,6 +522,7 @@ class Window(QMainWindow):
         self.result = result
         self.outcome = "success"
         self.transcript.setPlainText(result.text)
+        self.transcript.moveCursor(QTextCursor.MoveOperation.Start)
         self.saved_path.setText(str(result.file_path))
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
