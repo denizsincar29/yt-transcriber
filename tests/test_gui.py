@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 from yt_transcriber.app import Window, announce
 from yt_transcriber.core import Result
 
@@ -37,7 +37,8 @@ class GuiTests(unittest.TestCase):
                 result_path.write_text("Тест!", encoding="utf-8")
                 return Result("Тест!", result_path)
 
-            window = Window()
+            with patch('yt_transcriber.app.load_api_key', return_value=('test', 'stored')):
+                window = Window()
             window.show()
             try:
                 self.app.processEvents()
@@ -46,7 +47,6 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(window.language.itemData(0), "multi")
                 announce(window.status, "Проверка события")
                 window.source.setText(str(input_file))
-                window.key.setText("test")
                 window.destination.setText(directory)
                 with patch("yt_transcriber.app.run_job", side_effect=fake):
                     window.start()
@@ -59,3 +59,63 @@ class GuiTests(unittest.TestCase):
             finally:
                 window.close()
                 self.app.processEvents()
+
+    def test_first_launch_key_is_saved_and_reused(self):
+        stored = {}
+        def get_password(service, user):
+            return stored.get((service, user))
+        def set_password(service, user, password):
+            stored[(service, user)] = password
+        with (
+            patch.dict(os.environ, {"DEEPGRAM_API_KEY": ""}),
+            patch("yt_transcriber.credentials.keyring.get_password", side_effect=get_password),
+            patch("yt_transcriber.credentials.keyring.set_password", side_effect=set_password),
+            patch("yt_transcriber.app.QInputDialog.getText", return_value=("fake-test-key", True)) as dialog,
+        ):
+            first = Window()
+            try:
+                self.assertEqual(first.api_key, "")
+                self.assertTrue(first.ensure_api_key())
+                self.assertEqual(first.api_key, "fake-test-key")
+                self.assertEqual(first.key_source, "stored")
+                self.assertEqual(dialog.call_args.args[3], QLineEdit.EchoMode.Password)
+                self.assertNotIn("fake-test-key", first.key_button.text())
+                self.assertFalse(first.settings.contains("api_key"))
+            finally:
+                first.close()
+            second = Window()
+            try:
+                self.assertTrue(second.ensure_api_key())
+                self.assertEqual(second.api_key, "fake-test-key")
+                self.assertEqual(dialog.call_count, 1)
+            finally:
+                second.close()
+
+    def test_unavailable_keyring_explicit_session_only(self):
+        with (
+            patch("yt_transcriber.app.load_api_key", return_value=("", "")),
+            patch("yt_transcriber.app.save_api_key", return_value=False),
+            patch("yt_transcriber.app.QInputDialog.getText", return_value=("test-key", True)),
+            patch("yt_transcriber.app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes),
+        ):
+            window = Window()
+            try:
+                self.assertTrue(window.ensure_api_key())
+                self.assertEqual(window.key_source, "session")
+                self.assertEqual(window.api_key, "test-key")
+            finally:
+                window.close()
+
+    def test_cancelled_first_launch(self):
+        with (
+            patch("yt_transcriber.app.load_api_key", return_value=("", "")),
+            patch("yt_transcriber.app.QInputDialog.getText", return_value=("", False)),
+            patch("yt_transcriber.app.save_api_key") as save,
+        ):
+            window = Window()
+            try:
+                self.assertFalse(window.ensure_api_key())
+                self.assertEqual(window.api_key, "")
+                save.assert_not_called()
+            finally:
+                window.close()

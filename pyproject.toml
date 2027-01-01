@@ -5,6 +5,7 @@ description = "Accessible video and audio speech transcription with yt-dlp and D
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "keyring>=25.7.0",
     "pyside6-essentials>=6.8,<7",
     "yt-dlp[default]>=2026.12.12",
 ]

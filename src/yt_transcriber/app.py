@@ -1,19 +1,19 @@
 """Accessible native Qt interface. No third-party screen reader bridge needed."""
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QIODevice, QSaveFile, QSettings, QStandardPaths, QThread, QUrl, Signal, Qt
+from PySide6.QtCore import QIODevice, QSaveFile, QSettings, QStandardPaths, QThread, QTimer, QUrl, Signal, Qt
 from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QInputDialog, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QVBoxLayout, QWidget,
 )
 
 from .core import Cancellation, Cancelled, Job, Result, run_job, source_kind
+from .credentials import load_api_key, save_api_key
 from .languages import LANGUAGES
 
 
@@ -83,6 +83,7 @@ class Window(QMainWindow):
         self.cancelling = False
         self.outcome = ""
         self.settings = QSettings("yt-transcriber", "yt-transcriber")
+        self.api_key, self.key_source = load_api_key()
 
         container = QWidget()
         self.setCentralWidget(container)
@@ -98,11 +99,9 @@ class Window(QMainWindow):
         source_label.setBuddy(self.source)
         form.addRow(source_label, field_row(self.source, self.browse_source))
 
-        self.key = QLineEdit(os.environ.get("DEEPGRAM_API_KEY", ""))
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setAccessibleName("API-ключ Deepgram")
-        self.key.setAccessibleDescription("Ключ не записывается в настройки приложения.")
-        form.addRow("&Ключ Deepgram:", self.key)
+        self.key_button = button("Настроить &ключ…", self.configure_api_key)
+        self._refresh_key_button()
+        form.addRow("Ключ Deepgram:", self.key_button)
 
         self.language = QComboBox()
         self.language.setAccessibleName("Язык речи")
@@ -179,7 +178,7 @@ class Window(QMainWindow):
 
         # Explicit tab chain for keyboard and screen-reader users.
         chain = [
-            self.source, self.browse_source, self.key, self.language,
+            self.source, self.browse_source, self.key_button, self.language,
             self.destination, self.browse_destination, self.start_button,
             self.cancel_button, self.status, self.progress, self.transcript, self.saved_path,
             self.save_as_button, self.open_directory_button,
@@ -204,6 +203,61 @@ class Window(QMainWindow):
         self.status.setAccessibleName(f"Состояние: {message}")
         announce(self.status, message, urgent)
 
+    def _refresh_key_button(self):
+        descriptions = {
+            "stored": "Ключ сохранён. Изменить ключ Deepgram",
+            "environment": "Ключ из переменной среды. Изменить ключ Deepgram",
+            "session": "Ключ только на этот сеанс. Изменить ключ Deepgram",
+            "": "Ключ не задан. Настроить ключ Deepgram",
+        }
+        description = descriptions[self.key_source]
+        self.key_button.setText(description.split(". ")[0] + " — " + (
+            "&Настроить…" if not self.api_key else "&Изменить…"
+        ))
+        self.key_button.setAccessibleName(description)
+
+    def ensure_api_key(self) -> bool:
+        if self.api_key:
+            return True
+        return self.configure_api_key()
+
+    def configure_api_key(self) -> bool:
+        if self.worker is not None:
+            return False
+        while True:
+            key, accepted = QInputDialog.getText(
+                self, "Настройка Deepgram", "Введите API-ключ Deepgram:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not accepted:
+                self.key_button.setFocus()
+                return False
+            key = key.strip()
+            if key and not any(char.isspace() for char in key):
+                break
+            QMessageBox.warning(self, "Ключ не указан", "Введите непустой API-ключ без пробелов.")
+
+        if save_api_key(key):
+            self.api_key, self.key_source = key, "stored"
+            self._refresh_key_button()
+            self._status("API-ключ Deepgram сохранён в системном хранилище.")
+        else:
+            answer = QMessageBox.question(
+                self, "Не удалось сохранить API-ключ",
+                "Системное хранилище учётных данных недоступно. "
+                "Ключ можно использовать только до закрытия приложения. Продолжить?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self.key_button.setFocus()
+                return False
+            self.api_key, self.key_source = key, "session"
+            self._refresh_key_button()
+            self._status("API-ключ задан только на текущий сеанс.")
+        self.source.setFocus()
+        return True
+
     def choose_source(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Выберите аудио или видео", "",
@@ -220,7 +274,7 @@ class Window(QMainWindow):
             self.destination.setFocus()
 
     def _set_running(self, running: bool):
-        for widget in (self.source, self.browse_source, self.key, self.language,
+        for widget in (self.source, self.browse_source, self.key_button, self.language,
                        self.destination, self.browse_destination, self.start_button):
             widget.setEnabled(not running)
         self.cancel_button.setEnabled(running)
@@ -239,10 +293,9 @@ class Window(QMainWindow):
         except Exception as exc:
             self._validation_error(str(exc), self.source)
             return
-        key = self.key.text().strip()
-        if not key:
-            self._validation_error("Укажите API-ключ Deepgram.", self.key)
+        if not self.ensure_api_key():
             return
+        key = self.api_key
         if not self.destination.text().strip():
             self._validation_error("Укажите папку для результата.", self.destination)
             return
@@ -362,4 +415,5 @@ def main() -> int:
     app.setApplicationName("YT Transcriber")
     window = Window()
     window.show()
+    QTimer.singleShot(0, window.ensure_api_key)
     return app.exec()
