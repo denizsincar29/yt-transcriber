@@ -12,9 +12,12 @@ def redact(message: str, secrets: tuple[str, ...] = ()) -> str:
     for secret in sorted(set(secrets), key=len, reverse=True):
         if secret:
             message = message.replace(secret, "[скрыто]")
+    # Remove terminal color escapes from extractor errors.
+    message = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", message)
     # URLs may contain signed query strings, tokens, or private media identifiers.
     message = re.sub(r"https?://[^\s<>\"']+", "[URL скрыт]", message, flags=re.I)
     message = re.sub(r"(Authorization:\s*(?:Token|Bearer)\s+)\S+", r"\1[скрыто]", message, flags=re.I)
+    message = re.sub(r"((?:Set-Cookie|Cookie):\s*)[^\r\n]+", r"\1[скрыто]", message, flags=re.I)
     home = str(Path.home())
     if len(home) > 3:
         message = re.sub(re.escape(home), "~", message, flags=re.I)

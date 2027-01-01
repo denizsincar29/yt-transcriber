@@ -272,3 +272,79 @@ class GuiTests(unittest.TestCase):
                     self.assertFalse(Path(output).exists())
                 finally:
                     second.close()
+
+    def test_youtube_permission_required_and_remembered_in_session(self):
+        from PySide6.QtCore import QSettings
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            settings_path = str(folder / "settings.ini")
+            def new_settings(*_):
+                return QSettings(settings_path, QSettings.Format.IniFormat)
+            with (
+                patch("yt_transcriber.app.QSettings", side_effect=new_settings),
+                patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")),
+            ):
+                window = Window()
+                try:
+                    window.source.setText("https://www.youtube.com/watch?v=test")
+                    window.destination.setText(directory)
+                    window.youtube_browser.setCurrentIndex(window.youtube_browser.findData("firefox"))
+                    with (
+                        patch("yt_transcriber.app.QMessageBox.question", return_value=QMessageBox.StandardButton.No),
+                        patch("yt_transcriber.app.run_job") as blocked,
+                    ):
+                        window.start()
+                        self.assertIsNone(window.worker)
+                        blocked.assert_not_called()
+                    def fake(job, cancel, phase, progress, diagnostic):
+                        self.assertEqual(job.youtube_browser, "firefox")
+                        return Result("Done.", folder / "test.txt")
+                    with (
+                        patch("yt_transcriber.app.QMessageBox.question",
+                              return_value=QMessageBox.StandardButton.Yes) as consent,
+                        patch("yt_transcriber.app.run_job", side_effect=fake),
+                    ):
+                        window.start()
+                        self.wait_worker(window)
+                        window.start()
+                        self.wait_worker(window)
+                        consent.assert_called_once()
+                    self.assertEqual(window.transcript.toPlainText(), "Done.")
+                finally:
+                    window.close()
+                second = Window()
+                try:
+                    self.assertEqual(second.youtube_browser.currentData(), "firefox")
+                    self.assertEqual(second.approved_browsers, set())
+                finally:
+                    second.close()
+
+    def test_youtube_browser_not_used_for_local_file(self):
+        from PySide6.QtCore import QSettings
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            input_file = folder / "file.wav"
+            input_file.touch()
+            with (
+                patch("yt_transcriber.app.QSettings", side_effect=lambda *_: QSettings(
+                    str(folder / "settings.ini"), QSettings.Format.IniFormat)),
+                patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")),
+            ):
+                window = Window()
+                try:
+                    window.youtube_browser.setCurrentIndex(window.youtube_browser.findData("firefox"))
+                    window.source.setText(str(input_file))
+                    window.destination.setText(directory)
+                    def fake(job, cancel, phase, progress, diagnostic):
+                        self.assertEqual(job.youtube_browser, "")
+                        return Result("Done.", folder / "test.txt")
+                    with (
+                        patch("yt_transcriber.app.QMessageBox.question") as consent,
+                        patch("yt_transcriber.app.run_job", side_effect=fake),
+                    ):
+                        window.start()
+                        self.wait_worker(window)
+                        consent.assert_not_called()
+                    self.assertEqual(window.transcript.toPlainText(), "Done.")
+                finally:
+                    window.close()

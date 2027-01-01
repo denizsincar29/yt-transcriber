@@ -12,6 +12,12 @@ class DiagnosticTests(unittest.TestCase):
             self.assertNotIn(secret, result)
         self.assertIn("URL скрыт", result)
 
+    def test_cookie_header_and_terminal_escape_redacted(self):
+        result = redact("\x1b[0;31mERROR\x1b[0m\nCookie: SID=fake-session")
+        self.assertIn("ERROR", result)
+        self.assertNotIn("\x1b", result)
+        self.assertNotIn("fake-session", result)
+
     def test_file_contains_redacted_message(self):
         with tempfile.TemporaryDirectory() as directory:
             log = DiagnosticLog(Path(directory))

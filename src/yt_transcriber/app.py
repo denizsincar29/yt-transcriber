@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout, QWidget,
 )
 
-from .core import Cancellation, Cancelled, Job, Result, TranscriptionError, run_job, source_kind
+from .core import (Cancellation, Cancelled, Job, Result, TranscriptionError,
+                   is_youtube_url, run_job, source_kind)
 from .credentials import load_api_key, save_api_key
 from .diagnostics import DiagnosticLog, redact
 from .languages import LANGUAGES
@@ -91,6 +92,7 @@ class Window(QMainWindow):
         self.outcome = ""
         self.settings = QSettings("yt-transcriber", "yt-transcriber")
         self.api_key, self.key_source = load_api_key()
+        self.approved_browsers: set[str] = set()
         log_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
         self.diagnostics = DiagnosticLog(Path(log_dir) / "logs" if log_dir else None)
 
@@ -111,6 +113,29 @@ class Window(QMainWindow):
         self.key_button = button("Настроить &ключ…", self.configure_api_key)
         self._refresh_key_button()
         form.addRow("Ключ Deepgram:", self.key_button)
+
+        self.youtube_browser = QComboBox()
+        self.youtube_browser.setAccessibleName("Сессия YouTube")
+        self.youtube_browser.setAccessibleDescription(
+            "Выберите браузер, в котором вы вошли в свой аккаунт YouTube. "
+            "Перед первым использованием сессии потребуется подтверждение."
+        )
+        for label, code in (("Без входа", ""), ("Firefox", "firefox"),
+                            ("Google Chrome", "chrome"), ("Microsoft Edge", "edge")):
+            self.youtube_browser.addItem(label, code)
+        saved_browser = self.settings.value("youtube_browser", "", type=str)
+        self.youtube_browser.setCurrentIndex(max(0, self.youtube_browser.findData(saved_browser)))
+        self.youtube_browser.currentIndexChanged.connect(self._remember_youtube_browser)
+        self.youtube_login = button("Открыть &YouTube для входа", self.open_youtube_login)
+        self.youtube_login.setAccessibleName("Открыть YouTube в браузере для входа")
+        browser_label = QLabel("Сессия &YouTube:")
+        browser_label.setBuddy(self.youtube_browser)
+        browser_row = QWidget()
+        browser_layout = QHBoxLayout(browser_row)
+        browser_layout.setContentsMargins(0, 0, 0, 0)
+        browser_layout.addWidget(self.youtube_browser, 1)
+        browser_layout.addWidget(self.youtube_login)
+        form.addRow(browser_label, browser_row)
 
         self.language = QComboBox()
         self.language.setAccessibleName("Язык речи")
@@ -208,7 +233,8 @@ class Window(QMainWindow):
 
         # Explicit tab chain for keyboard and screen-reader users.
         chain = [
-            self.source, self.browse_source, self.key_button, self.language,
+            self.source, self.browse_source, self.key_button, self.youtube_browser,
+            self.youtube_login, self.language,
             self.destination, self.browse_destination, self.start_button,
             self.cancel_button, self.status, self.progress, self.journal, self.copy_log_button,
             self.open_log_button, self.transcript, self.saved_path,
@@ -321,6 +347,33 @@ class Window(QMainWindow):
         self.source.setFocus()
         return True
 
+    def _remember_youtube_browser(self):
+        # Persist only the browser name, never the authorization or the cookies.
+        self.settings.setValue("youtube_browser", self.youtube_browser.currentData() or "")
+        self.settings.sync()
+
+    def open_youtube_login(self):
+        if not QDesktopServices.openUrl(QUrl("https://www.youtube.com/")):
+            self._status("Не удалось открыть YouTube. Откройте youtube.com в своём браузере.", urgent=True)
+
+    def _authorize_youtube_browser(self, browser: str) -> bool:
+        if not browser or browser in self.approved_browsers:
+            return True
+        answer = QMessageBox.question(
+            self, "Разрешить вход через браузер?",
+            f"Программа прочитает локальные cookies браузера {self.youtube_browser.currentText()} "
+            "и оставит только cookies YouTube. Они не сохраняются в настройки или файл "
+            "и не передаются в Deepgram. Используйте свой аккаунт и разрешённые материалы. "
+            "Разрешить использование сессии до закрытия приложения?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            self.youtube_browser.setFocus()
+            return False
+        self.approved_browsers.add(browser)
+        return True
+
     def choose_source(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Выберите аудио или видео", "",
@@ -349,7 +402,8 @@ class Window(QMainWindow):
             self._log("Не удалось сохранить выбранную папку в настройках.")
 
     def _set_running(self, running: bool):
-        for widget in (self.source, self.browse_source, self.key_button, self.language,
+        for widget in (self.source, self.browse_source, self.key_button, self.youtube_browser,
+                       self.youtube_login, self.language,
                        self.destination, self.browse_destination, self.start_button):
             widget.setEnabled(not running)
         self.cancel_button.setEnabled(running)
@@ -404,7 +458,7 @@ class Window(QMainWindow):
         if self.worker is not None:
             return
         try:
-            kind, _ = source_kind(self.source.text())
+            kind, source = source_kind(self.source.text())
         except Exception as exc:
             self._validation_error(str(exc), self.source)
             return
@@ -415,7 +469,12 @@ class Window(QMainWindow):
         if destination is None:
             return
 
-        job = Job(self.source.text(), key, self.language.currentData(), destination)
+        browser = (self.youtube_browser.currentData() or "") if (
+            kind == "url" and is_youtube_url(str(source))
+        ) else ""
+        if not self._authorize_youtube_browser(browser):
+            return
+        job = Job(self.source.text(), key, self.language.currentData(), destination, browser)
         self.settings.setValue("language", job.language)
         self._remember_destination(str(destination))
         self.cancelling = False
@@ -465,6 +524,10 @@ class Window(QMainWindow):
         self.progress.setValue(0)
         message = redact(message, (self.api_key, self.source.text().strip()))
         self._log(f"Ошибка обработки: {message}")
+        if "sign in to confirm you" in message.lower() and "bot" in message.lower():
+            self._log("YouTube требует входа. Откройте YouTube в браузере, войдите в свой аккаунт "
+                      "и выберите этот браузер в поле «Сессия YouTube». "
+                      "Если вход уже настроен, проверьте его в браузере.")
         first_line = message.splitlines()[0] if message else "Неизвестная ошибка."
         self._status(f"Ошибка обработки: {first_line[:180]}. Подробности в журнале.",
                      urgent=True, log=False)

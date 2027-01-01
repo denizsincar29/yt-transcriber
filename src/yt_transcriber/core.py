@@ -20,6 +20,7 @@ from urllib.parse import urlencode, urlsplit
 SEGMENT_SECONDS = 1800
 UPLOAD_BLOCK = 256 * 1024
 MAX_UPLOAD = 2_000_000_000
+YOUTUBE_BROWSERS = ("firefox", "chrome", "edge")
 Phase = Callable[[str], None]
 Progress = Callable[[int], None]
 
@@ -73,6 +74,7 @@ class Job:
     api_key: str
     language: str
     destination: Path
+    youtube_browser: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,11 +102,42 @@ def source_kind(raw: str) -> tuple[str, str | Path]:
     raise TranscriptionError("Файл не найден. Укажите существующий файл или ссылку HTTP(S).")
 
 
+def is_youtube_host(hostname: str) -> bool:
+    host = hostname.lower().lstrip(".").rstrip(".")
+    return host in {"youtube.com", "youtu.be"} or host.endswith(".youtube.com")
+
+
+def is_youtube_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme.lower() == "https" and is_youtube_host(parsed.hostname or "")
+    except ValueError:
+        return False
+
+
+def _youtube_cookie_options(url: str, browser: str) -> dict:
+    # Browser credentials are opt-in, and never used for other sites or HTTP.
+    if not browser or not is_youtube_url(url):
+        return {}
+    if browser not in YOUTUBE_BROWSERS:
+        raise TranscriptionError("Браузер для входа в YouTube не поддерживается.")
+    return {"cookiesfrombrowser": (browser,)}
+
+
+def _restrict_youtube_cookies(jar) -> None:
+    """Discard unrelated website cookies before making any network request."""
+    for cookie in list(jar):
+        if not is_youtube_host(cookie.domain):
+            jar.clear(cookie.domain, cookie.path, cookie.name)
+
+
 def _valid_video(info: dict) -> None:
     if info.get("_type") in {"playlist", "multi_video"} or info.get("entries") is not None:
         raise TranscriptionError("В этой версии поддерживается один ролик, не плейлист.")
     if (info.get("age_limit") or 0) >= 18:
         raise TranscriptionError("Видео с возрастным ограничением не поддерживается.")
+    if info.get("availability") in {"private", "premium_only", "subscriber_only"}:
+        raise TranscriptionError("Закрытые, платные и доступные только подписчикам видео не поддерживаются.")
     if info.get("is_live") or info.get("live_status") in {"is_live", "is_upcoming"}:
         raise TranscriptionError("Дождитесь окончания трансляции и используйте её запись.")
 
@@ -127,7 +160,8 @@ class _ExtractorLogger:
 
 def download_audio(url: str, work: Path, cancel: Cancellation,
                    phase: Phase, progress: Progress,
-                   diagnostic: Phase = lambda _: None) -> tuple[Path, str]:
+                   diagnostic: Phase = lambda _: None,
+                   youtube_browser: str = "") -> tuple[Path, str]:
     from yt_dlp import YoutubeDL
     from yt_dlp.utils import DownloadError
 
@@ -136,6 +170,9 @@ def download_audio(url: str, work: Path, cancel: Cancellation,
         f"{name}={'найден' if shutil.which(name) else 'не найден'}"
         for name in ("deno", "node")
     ))
+    auth = _youtube_cookie_options(url, youtube_browser)
+    if auth:
+        diagnostic(f"YouTube: разрешена сессия браузера {youtube_browser}.")
     phase("Получение информации о видео…")
     common = {
         "quiet": True,
@@ -148,11 +185,17 @@ def download_audio(url: str, work: Path, cancel: Cancellation,
         "retries": 2,
         "fragment_retries": 2,
         "extractor_retries": 1,
-        # No browser cookies, credentials, DRM workarounds, or remote scripts.
+        # Never export a cookie file, enable DRM workarounds or use remote scripts.
         "cachedir": False,
+        **auth,
     }
     try:
         with YoutubeDL({**common, "extract_flat": "in_playlist"}) as ydl:
+            if auth:
+                phase("Чтение разрешённой сессии YouTube…")
+                _restrict_youtube_cookies(ydl.cookiejar)
+                cancel.check()
+                phase("Получение информации о видео…")
             info = ydl.extract_info(url, download=False)
         cancel.check()
         if not info:
@@ -180,6 +223,8 @@ def download_audio(url: str, work: Path, cancel: Cancellation,
             cancel.check()
             if (item.get("age_limit") or 0) >= 18:
                 return "Видео с возрастным ограничением не поддерживается"
+            if item.get("availability") in {"private", "premium_only", "subscriber_only"}:
+                return "Закрытые и платные видео не поддерживаются"
             if item.get("is_live") or item.get("live_status") in {"is_live", "is_upcoming"}:
                 return "Прямые трансляции не поддерживаются"
             return None
@@ -194,6 +239,9 @@ def download_audio(url: str, work: Path, cancel: Cancellation,
             "overwrites": True,
         }
         with YoutubeDL(options) as ydl:
+            if auth:
+                _restrict_youtube_cookies(ydl.cookiejar)
+                cancel.check()
             result = ydl.extract_info(url, download=True)
         cancel.check()
         if not result:
@@ -413,7 +461,8 @@ def run_job(job: Job, cancel: Cancellation, phase: Phase, progress: Progress,
     with tempfile.TemporaryDirectory(prefix="yt-transcriber-") as directory:
         work = Path(directory)
         if kind == "url":
-            media, title = download_audio(str(source), work, cancel, phase, progress, diagnostic)
+            media, title = download_audio(str(source), work, cancel, phase, progress,
+                                          diagnostic, job.youtube_browser)
         else:
             assert isinstance(source, Path)
             media, title = source, source.stem

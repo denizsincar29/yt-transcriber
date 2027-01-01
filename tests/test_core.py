@@ -183,5 +183,68 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(connection.closed)
 
 
+class YouTubeSessionTests(unittest.TestCase):
+    def test_cookie_options_only_for_https_youtube(self):
+        self.assertEqual(core._youtube_cookie_options("https://www.youtube.com/watch?v=test", "firefox"),
+                         {"cookiesfrombrowser": ("firefox",)})
+        self.assertEqual(core._youtube_cookie_options("https://youtu.be/test", "edge"),
+                         {"cookiesfrombrowser": ("edge",)})
+        for url in ("http://youtube.com/watch?v=test", "https://youtube.com.invalid/test",
+                    "https://evil.invalid/?next=https://youtube.com", "file:///test"):
+            self.assertEqual(core._youtube_cookie_options(url, "firefox"), {})
+        self.assertEqual(core._youtube_cookie_options("https://youtube.com/watch?v=test", ""), {})
+
+    def test_cookie_jar_contains_only_youtube_domains(self):
+        from http.cookiejar import Cookie, CookieJar
+        jar = CookieJar()
+        for domain in (".youtube.com", "www.youtube.com", ".google.com",
+                       ".example.test", ".youtube.com.example.test", "youtu.be"):
+            jar.set_cookie(Cookie(
+                0, "test", "fake", None, False, domain, True, domain.startswith("."),
+                "/", True, True, None, True, None, None, {}, False,
+            ))
+        core._restrict_youtube_cookies(jar)
+        self.assertEqual({cookie.domain for cookie in jar},
+                         {".youtube.com", "www.youtube.com", "youtu.be"})
+
+    def test_download_session_mock_no_cookie_export(self):
+        from http.cookiejar import Cookie, CookieJar
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            class FakeYDL:
+                def __init__(self, opts):
+                    self.opts = opts
+                    self.cookiejar = CookieJar()
+                    for domain in (".youtube.com", ".other.example"):
+                        self.cookiejar.set_cookie(Cookie(
+                            0, "test", "fake", None, False, domain, True, True,
+                            "/", True, True, None, True, None, None, {}, False,
+                        ))
+                    calls.append(opts)
+                def __enter__(self): return self
+                def __exit__(self, *_): pass
+                def extract_info(self, url, download):
+                    self_outer.assertEqual([cookie.domain for cookie in self.cookiejar], [".youtube.com"])
+                    if download:
+                        (work / "source.webm").write_bytes(b"fake")
+                    return {"title": "Test", "age_limit": 0, "availability": "public"}
+            self_outer = self
+            with patch("yt_dlp.YoutubeDL", side_effect=FakeYDL):
+                result, title = core.download_audio("https://youtube.com/watch?v=test", work,
+                    core.Cancellation(), lambda _: None, lambda _: None, youtube_browser="firefox")
+            self.assertEqual(title, "Test")
+            self.assertTrue(result.is_file())
+            for opts in calls:
+                self.assertEqual(opts["cookiesfrombrowser"], ("firefox",))
+                self.assertNotIn("cookiefile", opts)
+
+    def test_explicit_restricted_video_rejected(self):
+        for info in ({"availability": "private"}, {"availability": "premium_only"},
+                     {"availability": "subscriber_only"}, {"age_limit": 18}):
+            with self.assertRaises(core.TranscriptionError):
+                core._valid_video(info)
+
+
 if __name__ == "__main__":
     unittest.main()
