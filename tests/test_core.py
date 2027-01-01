@@ -246,5 +246,66 @@ class YouTubeSessionTests(unittest.TestCase):
                 core._valid_video(info)
 
 
+class WebsiteSupportTests(unittest.TestCase):
+    def test_installed_extractors_match_individual_media_urls(self):
+        from yt_dlp.extractor import gen_extractor_classes
+        examples = [
+            ("TikTok", "https://www.tiktok.com/@example/video/1234567890123456789"),
+            ("TikTokVM", "https://vm.tiktok.com/ZMExample/"),
+            ("TikTokVM", "https://vt.tiktok.com/ZMExample/"),
+            ("VK", "https://vkvideo.ru/video-123456_123456789"),
+            ("Rutube", "https://rutube.ru/video/0123456789abcdef0123456789abcdef/"),
+            ("Vimeo", "https://vimeo.com/123456789"),
+            ("Dailymotion", "https://www.dailymotion.com/video/x123abc"),
+            ("Instagram", "https://www.instagram.com/reel/C0ExampleId/"),
+            ("Soundcloud", "https://soundcloud.com/example/sample"),
+            ("TwitchVod", "https://www.twitch.tv/videos/1234567890"),
+        ]
+        extractors = gen_extractor_classes()
+        for expected, url in examples:
+            with self.subTest(extractor=expected, url=url):
+                self.assertEqual(core.source_kind(url), ("url", url))
+                actual = next(ie.ie_key() for ie in extractors if ie.suitable(url))
+                self.assertEqual(actual, expected)
+                self.assertEqual(core._youtube_cookie_options(url, "firefox"), {})
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg missing")
+    def test_video_only_download_format_fallback(self):
+        """A generic website provides a combined video/audio file (not audio-only)."""
+        import subprocess
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            video = folder / "test.mp4"
+            # Create an original synthetic test video; no external media or protected content.
+            subprocess.run([
+                shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:r=5",
+                "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                "-t", "1", "-c:v", "mpeg4", "-c:a", "aac", str(video),
+            ], check=True)
+            server = http.server.ThreadingHTTPServer(
+                ("127.0.0.1", 0), functools.partial(Handler, directory=d))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                def fake(path, api_key, language, *args):
+                    self.assertTrue(path.read_bytes().startswith(b"fLaC"))
+                    return "Тест."
+                url = f"http://127.0.0.1:{server.server_port}/test.mp4"
+                with patch.object(core, "transcribe_segment", side_effect=fake):
+                    result = core.run_job(core.Job(url, "fake", "multi", folder, "firefox"),
+                        core.Cancellation(), lambda _: None, lambda _: None)
+                self.assertEqual(result.text, "Тест.")
+                self.assertTrue(result.file_path.is_file())
+                self.assertTrue(video.is_file())
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+
 if __name__ == "__main__":
     unittest.main()

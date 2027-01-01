@@ -43,6 +43,7 @@ class GuiTests(unittest.TestCase):
             window.show()
             try:
                 self.app.processEvents()
+                self.assertEqual(window.windowTitle(), "Транскрибатор аудио и видео")
                 self.assertEqual(window.source.accessibleName(), "Ссылка или путь к медиафайлу")
                 self.assertGreater(window.language.count(), 50)
                 self.assertEqual(window.language.itemData(0), "multi")

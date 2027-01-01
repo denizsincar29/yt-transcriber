@@ -97,7 +97,7 @@ def field_row(edit: QLineEdit, browse: QPushButton) -> QWidget:
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("YT Transcriber")
+        self.setWindowTitle("Транскрибатор аудио и видео")
         self.resize(780, 620)
         self.worker: Worker | None = None
         self.result: Result | None = None
@@ -118,7 +118,8 @@ class Window(QMainWindow):
 
         self.source = QLineEdit()
         self.source.setAccessibleName("Ссылка или путь к медиафайлу")
-        self.source.setPlaceholderText("https://… или локальный файл")
+        self.source.setPlaceholderText("Ссылка YouTube, TikTok или другого сайта; локальный файл")
+        self.source.setAccessibleDescription("Поддерживаются ссылки на отдельные ролики и аудиозаписи из источников yt-dlp, а также локальные медиафайлы.")
         self.browse_source = button("Выбрать &файл…", self.choose_source)
         source_label = QLabel("&Источник:")
         source_label.setBuddy(self.source)
@@ -131,7 +132,7 @@ class Window(QMainWindow):
         self.youtube_browser = QComboBox()
         self.youtube_browser.setAccessibleName("Сессия YouTube")
         self.youtube_browser.setAccessibleDescription(
-            "Выберите браузер, в котором вы вошли в свой аккаунт YouTube. "
+            "Настройка действует только для YouTube. Выберите браузер, в котором вы вошли в свой аккаунт YouTube. "
             "Перед первым использованием сессии потребуется подтверждение."
         )
         for label, code in (("Без входа", ""), ("Firefox", "firefox"),
