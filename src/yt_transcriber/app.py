@@ -285,6 +285,43 @@ class Window(QMainWindow):
         QMessageBox.warning(self, "Проверьте данные", message)
         widget.setFocus()
 
+    def _confirm_create_destination(self, destination: Path) -> bool:
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setWindowTitle("Папка не существует")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"Папка не существует:\n{destination}\nСоздать её?")
+        create = dialog.addButton("&Создать", QMessageBox.ButtonRole.AcceptRole)
+        cancel = dialog.addButton("&Отмена", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(create)
+        dialog.setEscapeButton(cancel)
+        dialog.exec()
+        return dialog.clickedButton() is create
+
+    def _prepare_destination(self) -> Path | None:
+        value = self.destination.text().strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        if not value:
+            self._validation_error("Укажите папку для результата.", self.destination)
+            return None
+        try:
+            destination = Path(value).expanduser().resolve()
+            if destination.is_dir():
+                return destination
+            if destination.exists():
+                self._validation_error("Указанный путь ведёт к файлу, а не к папке.", self.destination)
+                return None
+            if not self._confirm_create_destination(destination):
+                self.destination.setFocus()
+                return None
+            destination.mkdir(parents=True, exist_ok=True)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._validation_error(f"Не удалось открыть или создать папку.\n{exc}", self.destination)
+            return None
+        self.destination.setText(str(destination))
+        return destination
+
     def start(self):
         if self.worker is not None:
             return
@@ -296,17 +333,13 @@ class Window(QMainWindow):
         if not self.ensure_api_key():
             return
         key = self.api_key
-        if not self.destination.text().strip():
-            self._validation_error("Укажите папку для результата.", self.destination)
-            return
-        destination = Path(self.destination.text().strip()).expanduser()
-        if not destination.is_dir():
-            self._validation_error("Указанная папка не существует.", self.destination)
+        destination = self._prepare_destination()
+        if destination is None:
             return
 
         job = Job(self.source.text(), key, self.language.currentData(), destination)
         self.settings.setValue("language", job.language)
-        self.settings.setValue("destination", str(destination.resolve()))
+        self.settings.setValue("destination", str(destination))
         self.cancelling = False
         self.outcome = ""
         self.close_after = False

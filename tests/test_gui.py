@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 from yt_transcriber.app import Window, announce
 from yt_transcriber.core import Result
@@ -117,5 +118,80 @@ class GuiTests(unittest.TestCase):
                 self.assertFalse(window.ensure_api_key())
                 self.assertEqual(window.api_key, "")
                 save.assert_not_called()
+            finally:
+                window.close()
+
+    def test_create_missing_destination_and_continue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            input_file = folder / "input.wav"
+            input_file.touch()
+            destination = folder / "new" / "transcripts"
+            with patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")):
+                window = Window()
+            window.show()
+            try:
+                window.source.setText(str(input_file))
+                window.destination.setText(str(destination))
+                def create():
+                    dialog = QApplication.activeModalWidget()
+                    if isinstance(dialog, QMessageBox):
+                        dialog.defaultButton().click()
+                def fake(job, cancel, phase, progress):
+                    output = job.destination / "input.txt"
+                    output.write_text("Done.", encoding="utf-8")
+                    return Result("Done.", output)
+                QTimer.singleShot(0, create)
+                with patch("yt_transcriber.app.run_job", side_effect=fake):
+                    window.start()
+                    self.wait_worker(window)
+                self.assertTrue(destination.is_dir())
+                self.assertTrue((destination / "input.txt").is_file())
+            finally:
+                window.close()
+
+    def test_cancel_missing_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "not-created"
+            with patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")):
+                window = Window()
+            try:
+                window.destination.setText(str(destination))
+                with patch.object(window, "_confirm_create_destination", return_value=False):
+                    self.assertIsNone(window._prepare_destination())
+                self.assertFalse(destination.exists())
+            finally:
+                window.close()
+
+    def test_file_as_destination_is_not_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "not-a-folder"
+            destination.write_text("keep", encoding="utf-8")
+            with patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")):
+                window = Window()
+            try:
+                window.destination.setText(str(destination))
+                with patch.object(window, "_validation_error") as error:
+                    self.assertIsNone(window._prepare_destination())
+                    error.assert_called_once()
+                self.assertEqual(destination.read_text(encoding="utf-8"), "keep")
+            finally:
+                window.close()
+
+    def test_destination_creation_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "denied"
+            with patch("yt_transcriber.app.load_api_key", return_value=("test", "stored")):
+                window = Window()
+            try:
+                window.destination.setText(str(destination))
+                with (
+                    patch.object(window, "_confirm_create_destination", return_value=True),
+                    patch("pathlib.Path.mkdir", side_effect=PermissionError("denied")),
+                    patch.object(window, "_validation_error") as error,
+                ):
+                    self.assertIsNone(window._prepare_destination())
+                    error.assert_called_once()
+                self.assertFalse(destination.exists())
             finally:
                 window.close()
