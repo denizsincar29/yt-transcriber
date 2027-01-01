@@ -1,0 +1,17 @@
+[project]
+name = "yt-transcriber"
+version = "0.1.0"
+description = "Accessible video and audio speech transcription with yt-dlp and Deepgram"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyside6-essentials>=6.8,<7",
+    "yt-dlp[default]>=2026.12.12",
+]
+
+[project.scripts]
+yt-transcriber = "yt_transcriber:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"

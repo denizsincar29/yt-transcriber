@@ -1,0 +1,365 @@
+"""Accessible native Qt interface. No third-party screen reader bridge needed."""
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QIODevice, QSaveFile, QSettings, QStandardPaths, QThread, QUrl, Signal, Qt
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QPushButton, QVBoxLayout, QWidget,
+)
+
+from .core import Cancellation, Cancelled, Job, Result, run_job, source_kind
+from .languages import LANGUAGES
+
+
+class Worker(QThread):
+    phase = Signal(str)
+    progress = Signal(int)
+    success = Signal(object)
+    failure = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, job: Job, parent=None):
+        super().__init__(parent)
+        self.job = job
+        self.token = Cancellation()
+
+    def run(self):
+        try:
+            result = run_job(self.job, self.token, self.phase.emit, self.progress.emit)
+        except Cancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            if self.token.cancelled:
+                self.cancelled.emit()
+            else:
+                message = str(exc) or type(exc).__name__
+                if self.job.api_key:
+                    message = message.replace(self.job.api_key, "[скрыто]")
+                self.failure.emit(message)
+        else:
+            self.success.emit(result)
+
+    def request_cancel(self):
+        self.token.cancel()
+
+
+def announce(widget: QWidget, message: str, urgent: bool = False) -> None:
+    """Qt 6.8+ accessibility event; delivery depends on platform and reader."""
+    event = QAccessibleAnnouncementEvent(widget, message)
+    event.setPoliteness(QAccessible.AnnouncementPoliteness.Assertive if urgent
+                        else QAccessible.AnnouncementPoliteness.Polite)
+    QAccessible.updateAccessibility(event)
+
+
+def button(text: str, callback) -> QPushButton:
+    control = QPushButton(text)
+    control.clicked.connect(callback)
+    return control
+
+
+def field_row(edit: QLineEdit, browse: QPushButton) -> QWidget:
+    widget = QWidget()
+    layout = QHBoxLayout(widget)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(edit, 1)
+    layout.addWidget(browse)
+    return widget
+
+
+class Window(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("YT Transcriber")
+        self.resize(780, 620)
+        self.worker: Worker | None = None
+        self.result: Result | None = None
+        self.close_after = False
+        self.cancelling = False
+        self.outcome = ""
+        self.settings = QSettings("yt-transcriber", "yt-transcriber")
+
+        container = QWidget()
+        self.setCentralWidget(container)
+        layout = QVBoxLayout(container)
+        form = QFormLayout()
+        layout.addLayout(form)
+
+        self.source = QLineEdit()
+        self.source.setAccessibleName("Ссылка или путь к медиафайлу")
+        self.source.setPlaceholderText("https://… или локальный файл")
+        self.browse_source = button("Выбрать &файл…", self.choose_source)
+        source_label = QLabel("&Источник:")
+        source_label.setBuddy(self.source)
+        form.addRow(source_label, field_row(self.source, self.browse_source))
+
+        self.key = QLineEdit(os.environ.get("DEEPGRAM_API_KEY", ""))
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key.setAccessibleName("API-ключ Deepgram")
+        self.key.setAccessibleDescription("Ключ не записывается в настройки приложения.")
+        form.addRow("&Ключ Deepgram:", self.key)
+
+        self.language = QComboBox()
+        self.language.setAccessibleName("Язык речи")
+        self.language.setAccessibleDescription(
+            "Авто распознаёт смешанную речь; конкретный язык использует одноязычную модель."
+        )
+        for name, code in LANGUAGES:
+            self.language.addItem(name, code)
+        saved_language = self.settings.value("language", "multi", type=str)
+        selected = self.language.findData(saved_language)
+        self.language.setCurrentIndex(max(0, selected))
+        form.addRow("&Язык:", self.language)
+
+        default_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        if not default_dir or not Path(default_dir).is_dir():
+            default_dir = str(Path.home())
+        self.destination = QLineEdit(self.settings.value("destination", default_dir, type=str))
+        if not Path(self.destination.text()).is_dir():
+            self.destination.setText(default_dir)
+        self.destination.setAccessibleName("Папка для TXT")
+        self.browse_destination = button("Выбрать &папку…", self.choose_destination)
+        dest_label = QLabel("Папка для &TXT:")
+        dest_label.setBuddy(self.destination)
+        form.addRow(dest_label, field_row(self.destination, self.browse_destination))
+
+        actions = QHBoxLayout()
+        self.start_button = button("&Начать", self.start)
+        self.cancel_button = button("&Отменить", self.cancel)
+        self.cancel_button.setEnabled(False)
+        actions.addWidget(self.start_button)
+        actions.addWidget(self.cancel_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        self.status = QLabel("Готово к работе.")
+        self.status.setAccessibleName("Состояние: готово к работе")
+        self.status.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setAccessibleName("Ход текущего этапа")
+        self.progress.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+
+        self.transcript = QPlainTextEdit()
+        self.transcript.setReadOnly(True)
+        self.transcript.setTabChangesFocus(True)
+        self.transcript.setAccessibleName("Распознанный текст")
+        # No syntax highlighting, rich text, custom painting or per-word widgets.
+        transcript_label = QLabel("&Результат:")
+        transcript_label.setBuddy(self.transcript)
+        layout.addWidget(transcript_label)
+        layout.addWidget(self.transcript, 1)
+
+        self.saved_path = QLineEdit()
+        self.saved_path.setReadOnly(True)
+        self.saved_path.setAccessibleName("Путь к сохранённому TXT")
+        saved_label = QLabel("Сохранённый &файл:")
+        saved_label.setBuddy(self.saved_path)
+        layout.addWidget(saved_label)
+        layout.addWidget(self.saved_path)
+
+        results = QHBoxLayout()
+        self.save_as_button = button("Сохранить &как…", self.save_as)
+        self.open_directory_button = button("Открыть папку результата", self.open_directory)
+        self.save_as_button.setEnabled(False)
+        self.open_directory_button.setEnabled(False)
+        results.addWidget(self.save_as_button)
+        results.addWidget(self.open_directory_button)
+        results.addStretch()
+        layout.addLayout(results)
+
+        # Explicit tab chain for keyboard and screen-reader users.
+        chain = [
+            self.source, self.browse_source, self.key, self.language,
+            self.destination, self.browse_destination, self.start_button,
+            self.cancel_button, self.status, self.progress, self.transcript, self.saved_path,
+            self.save_as_button, self.open_directory_button,
+        ]
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+        self.source.setFocus()
+
+        self.shortcuts = [
+            QShortcut(QKeySequence(key), self, activated=callback)
+            for key, callback in (
+                ("Ctrl+L", self.source.setFocus),
+                ("Ctrl+Return", self.start),
+                ("Ctrl+Enter", self.start),
+                ("Ctrl+Shift+X", self.cancel),
+                ("Ctrl+S", self.save_as),
+            )
+        ]
+
+    def _status(self, message: str, *, urgent: bool = False):
+        self.status.setText(message)
+        self.status.setAccessibleName(f"Состояние: {message}")
+        announce(self.status, message, urgent)
+
+    def choose_source(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите аудио или видео", "",
+            "Медиа (*.mp3 *.wav *.ogg *.opus *.flac *.m4a *.aac *.wma *.mp4 *.mkv *.webm *.mov *.avi *.m4v);;Все файлы (*)",
+        )
+        if path:
+            self.source.setText(path)
+            self.source.setFocus()
+
+    def choose_destination(self):
+        path = QFileDialog.getExistingDirectory(self, "Папка для текста", self.destination.text())
+        if path:
+            self.destination.setText(path)
+            self.destination.setFocus()
+
+    def _set_running(self, running: bool):
+        for widget in (self.source, self.browse_source, self.key, self.language,
+                       self.destination, self.browse_destination, self.start_button):
+            widget.setEnabled(not running)
+        self.cancel_button.setEnabled(running)
+        self.save_as_button.setEnabled(not running and self.result is not None)
+        self.open_directory_button.setEnabled(not running and self.result is not None)
+
+    def _validation_error(self, message: str, widget: QWidget):
+        QMessageBox.warning(self, "Проверьте данные", message)
+        widget.setFocus()
+
+    def start(self):
+        if self.worker is not None:
+            return
+        try:
+            source_kind(self.source.text())
+        except Exception as exc:
+            self._validation_error(str(exc), self.source)
+            return
+        key = self.key.text().strip()
+        if not key:
+            self._validation_error("Укажите API-ключ Deepgram.", self.key)
+            return
+        if not self.destination.text().strip():
+            self._validation_error("Укажите папку для результата.", self.destination)
+            return
+        destination = Path(self.destination.text().strip()).expanduser()
+        if not destination.is_dir():
+            self._validation_error("Указанная папка не существует.", self.destination)
+            return
+
+        job = Job(self.source.text(), key, self.language.currentData(), destination)
+        self.settings.setValue("language", job.language)
+        self.settings.setValue("destination", str(destination.resolve()))
+        self.cancelling = False
+        self.outcome = ""
+        self.close_after = False
+        self._set_running(True)
+        # Keep the previous transcript until the new job succeeds.
+        self.progress.setRange(0, 0)
+        self._status("Начинаю обработку…")
+        self.cancel_button.setFocus()
+
+        worker = Worker(job, self)
+        self.worker = worker
+        worker.phase.connect(self.on_phase)
+        worker.progress.connect(self.on_progress)
+        worker.success.connect(self.on_success)
+        worker.failure.connect(self.on_failure)
+        worker.cancelled.connect(self.on_cancelled)
+        worker.finished.connect(self.on_finished)
+        worker.start()
+
+    def on_phase(self, message: str):
+        if not self.cancelling:
+            self.progress.setRange(0, 0)
+            self._status(message)
+
+    def on_progress(self, value: int):
+        if not self.cancelling:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(value)
+
+    def on_success(self, result: Result):
+        self.result = result
+        self.outcome = "success"
+        self.transcript.setPlainText(result.text)
+        self.saved_path.setText(str(result.file_path))
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self._status(f"Готово. Текст сохранён: {result.file_path.name}")
+
+    def on_failure(self, message: str):
+        self.outcome = "failure"
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._status("Ошибка обработки.", urgent=True)
+        if not self.close_after:
+            QMessageBox.critical(self, "Ошибка", message)
+
+    def on_cancelled(self):
+        self.outcome = "cancelled"
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self._status("Обработка отменена.")
+
+    def on_finished(self):
+        finished = self.worker
+        self.worker = None
+        if finished is not None:
+            finished.deleteLater()
+        self.cancelling = False
+        self._set_running(False)
+        if self.close_after:
+            self.close()
+        elif self.outcome == "success":
+            self.transcript.setFocus()
+        else:
+            self.start_button.setFocus()
+
+    def cancel(self):
+        if self.worker is not None and not self.cancelling and not self.outcome:
+            self.cancelling = True
+            self.cancel_button.setEnabled(False)
+            self.worker.request_cancel()
+            self._status("Отмена запрошена…")
+
+    def save_as(self):
+        if self.result is None or self.worker is not None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить TXT", str(self.result.file_path), "Текст (*.txt)"
+        )
+        if not path:
+            return
+        data = (self.result.text.rstrip() + "\n").encode("utf-8")
+        file = QSaveFile(path)
+        if (not file.open(QIODevice.OpenModeFlag.WriteOnly)
+                or file.write(data) != len(data) or not file.commit()):
+            QMessageBox.critical(self, "Ошибка сохранения", file.errorString())
+            return
+        self._status(f"Копия сохранена: {path}")
+
+    def open_directory(self):
+        if self.result is not None:
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.result.file_path.parent))):
+                QMessageBox.warning(self, "Не удалось открыть папку", str(self.result.file_path.parent))
+
+    def closeEvent(self, event):
+        if self.worker is not None:
+            self.close_after = True
+            self.cancel()
+            event.ignore()
+        else:
+            event.accept()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("YT Transcriber")
+    window = Window()
+    window.show()
+    return app.exec()
